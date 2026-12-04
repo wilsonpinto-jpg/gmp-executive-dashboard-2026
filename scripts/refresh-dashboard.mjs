@@ -9,6 +9,7 @@ const ROOT_DIR = path.resolve(__dirname, '..');
 
 const PROJECT_ID = process.env.GCP_PROJECT_ID || 'servin-maps-dev';
 const TABLE_FQN = '`servin-maps-dev.bd_places_ins.consumo_maps_wilson_2026`';
+const HIST_REPORT_FQN = '`master-billing-project.BILLING_MR.billing_report`';
 
 const bq = new BigQuery({ projectId: PROJECT_ID });
 
@@ -33,6 +34,14 @@ function formatBogotaDateShort(date = new Date()) {
     year: 'numeric'
   });
   return fmt.format(date);
+}
+
+function shortClientName(name) {
+  return (name || 'Sin Nombre')
+    .replace(/^(MX|PE|BR|PTY|EC|GTM|SALV|CO|PS|VE|NIC)\s*-\s*/i, '')
+    .replace(/^(MAPS|CLOUD|CLOUD\/MAPS)\s*-\s*/i, '')
+    .replace(/\s*-\s*(SERVINFORMACION|SERVIMEXICO|SERVIBRASIL|SERVIPERU|SERVIUSA|SERVIECUADOR|SERVIPANAMA|SERVISALVADOR|SERVIGUATEMALA)\s*$/i, '')
+    .trim();
 }
 
 async function fetchBigQueryData() {
@@ -68,13 +77,15 @@ async function fetchBigQueryData() {
     `
   });
 
-  // 3. Client Cohort Analysis (2025 full year, 2025 exact same-day YTD vs 2026 YTD)
+  // 3. Client Cohort Analysis (2025 full year, 2025 exact same-day YTD vs 2026 YTD, plus 2025 zero-cost activity)
   const [clientRows] = await bq.query({
     query: `
       WITH client_years AS (
         SELECT 
           billing_account_id,
           MAX(Billing_account_name) AS name,
+          MIN(mesfac) AS first_mes_wilson,
+          COUNTIF(SUBSTR(mesfac, 1, 4) = '2025') AS rows_2025,
           ROUND(SUM(CASE WHEN SUBSTR(mesfac, 1, 4) = '2025' THEN cost ELSE 0 END), 2) AS cost_2025,
           ROUND(SUM(CASE WHEN SUBSTR(mesfac, 1, 4) = '2025' AND usage_start_time <= DATE_SUB(CURRENT_DATE('America/Bogota'), INTERVAL 1 YEAR) THEN cost ELSE 0 END), 2) AS cost_2025_ytd,
           ROUND(SUM(CASE WHEN SUBSTR(mesfac, 1, 4) = '2026' THEN cost ELSE 0 END), 2) AS cost_2026,
@@ -86,6 +97,8 @@ async function fetchBigQueryData() {
       SELECT 
         billing_account_id,
         name,
+        first_mes_wilson,
+        rows_2025,
         cost_2025,
         cost_2025_ytd,
         cost_2026,
@@ -93,15 +106,76 @@ async function fetchBigQueryData() {
         active_2026,
         ROUND(cost_2026 - cost_2025_ytd, 2) AS diff_ytd,
         CASE 
-          WHEN cost_2025 = 0 AND cost_2026 > 0 THEN 'NEW_LOGO'
+          WHEN cost_2025 = 0 AND cost_2026 > 0 THEN 'CANDIDATE_NEW'
           WHEN cost_2025 > 0 AND cost_2026 = 0 THEN 'CHURN'
           WHEN cost_2026 > cost_2025_ytd THEN 'EXPANSION'
           WHEN cost_2026 < cost_2025_ytd THEN 'CONTRACTION'
           ELSE 'FLAT'
-        END AS status
+        END AS raw_status
       FROM client_years
       ORDER BY cost_2026 DESC, cost_2025 DESC
     `
+  });
+
+  // 3b. Historical audit of CANDIDATE_NEW accounts against BILLING_MR.billing_report (2023-2025 Cloud & Maps)
+  const candidateNewIds = clientRows
+    .filter(c => c.raw_status === 'CANDIDATE_NEW')
+    .map(c => c.billing_account_id);
+
+  const histMap = {};
+  if (candidateNewIds.length > 0) {
+    try {
+      const [histRows] = await bq.query({
+        query: `
+          SELECT
+            billing_account_id,
+            MIN(month) AS first_month_any_gcp,
+            ROUND(SUM(CASE WHEN SUBSTR(month, 1, 4) <= '2024' AND LOWER(Tipo) LIKE '%map%' THEN cost ELSE 0 END), 2) AS maps_cost_le2024,
+            ROUND(SUM(CASE WHEN SUBSTR(month, 1, 4) <= '2025' AND LOWER(Tipo) NOT LIKE '%map%' THEN cost ELSE 0 END), 2) AS cloud_cost_le2025
+          FROM ${HIST_REPORT_FQN}
+          WHERE billing_account_id IN UNNEST(@ids)
+          GROUP BY 1
+        `,
+        params: { ids: candidateNewIds }
+      });
+      histRows.forEach(r => { histMap[r.billing_account_id] = r; });
+    } catch (e) {
+      console.warn('[Refresh] Aviso: no se pudo consultar BILLING_MR.billing_report; usando solo rows_2025:', e.message);
+    }
+  }
+
+  // Classify each client rigorously (distinguishing New Consoles 2026 vs Reactivated / Free Tier / Cross-Sell)
+  const enrichedClients = clientRows.map(c => {
+    let status = c.raw_status;
+    let subStatus = '';
+
+    if (c.raw_status === 'CANDIDATE_NEW') {
+      const h = histMap[c.billing_account_id] || {};
+      const existed2025FreeTier = Number(c.rows_2025) > 0;
+      const paidMapsPre2025 = Number(h.maps_cost_le2024 || 0) > 0;
+      const existedPre2026Gcp = Boolean(h.first_month_any_gcp && h.first_month_any_gcp < '202601');
+      const hadCloudPre2026 = Number(h.cloud_cost_le2025 || 0) > 0;
+
+      if (paidMapsPre2025) {
+        status = 'REACTIVATED_CROSSSELL';
+        subStatus = 'Reactivado Maps (Pre-2025)';
+      } else if (existed2025FreeTier) {
+        status = 'REACTIVATED_CROSSSELL';
+        subStatus = 'Capa Gratuita 2025 ($0)';
+      } else if (hadCloudPre2026 || existedPre2026Gcp) {
+        status = 'REACTIVATED_CROSSSELL';
+        subStatus = 'Cross-Sell Cloud → Maps';
+      } else {
+        status = 'NEW_CONSOLE';
+        subStatus = `Nueva Consola (${c.first_mes_wilson || '2026'})`;
+      }
+    }
+
+    return {
+      ...c,
+      status,
+      subStatus
+    };
   });
 
   // 4. Top SKUs (2025 full, 2025 exact same-day YTD, 2026 YTD)
@@ -145,38 +219,60 @@ async function fetchBigQueryData() {
   }
 
   // Cohorts
-  const newLogos = clientRows.filter(c => c.status === 'NEW_LOGO');
-  const churned = clientRows.filter(c => c.status === 'CHURN');
-  const expansions = clientRows.filter(c => c.status === 'EXPANSION');
-  const contractions = clientRows.filter(c => c.status === 'CONTRACTION');
+  const newConsoles = enrichedClients.filter(c => c.status === 'NEW_CONSOLE');
+  const reactivatedCrossSell = enrichedClients.filter(c => c.status === 'REACTIVATED_CROSSSELL');
+  const allNewBilling = [...newConsoles, ...reactivatedCrossSell];
+  const churned = enrichedClients.filter(c => c.status === 'CHURN');
+  const expansions = enrichedClients.filter(c => c.status === 'EXPANSION');
+  const contractions = enrichedClients.filter(c => c.status === 'CONTRACTION');
 
-  const total2025_ytd = Math.round(clientRows.reduce((acc, c) => acc + (Number(c.cost_2025_ytd) || 0), 0));
-  const total2025_full = Math.round(clientRows.reduce((acc, c) => acc + (Number(c.cost_2025) || 0), 0));
-  const total2026 = Math.round(clientRows.reduce((acc, c) => acc + (Number(c.cost_2026) || 0), 0));
+  const total2025_ytd = Math.round(enrichedClients.reduce((acc, c) => acc + (Number(c.cost_2025_ytd) || 0), 0));
+  const total2025_full = Math.round(enrichedClients.reduce((acc, c) => acc + (Number(c.cost_2025) || 0), 0));
+  const total2026 = Math.round(enrichedClients.reduce((acc, c) => acc + (Number(c.cost_2026) || 0), 0));
   const diff_ytd = total2026 - total2025_ytd;
   const diff_ytd_pct = total2025_ytd > 0 ? Number(((diff_ytd / total2025_ytd) * 100).toFixed(1)) : 0;
 
-  const clients2025 = clientRows.filter(c => Number(c.active_2025) === 1).length;
-  const clients2026 = clientRows.filter(c => Number(c.active_2026) === 1).length;
+  const clients2025 = enrichedClients.filter(c => Number(c.active_2025) === 1).length;
+  const clients2026 = enrichedClients.filter(c => Number(c.active_2026) === 1).length;
   const arpu2025 = clients2025 > 0 ? Math.round(total2025_ytd / clients2025) : 0;
   const arpu2026 = clients2026 > 0 ? Math.round(total2026 / clients2026) : 0;
   const arpuDiffPct = arpu2025 > 0 ? Number((((arpu2026 - arpu2025) / arpu2025) * 100).toFixed(1)) : 0;
 
-  const newLogosRev = Math.round(newLogos.reduce((a, b) => a + (Number(b.cost_2026) || 0), 0));
+  const newConsolesRev = Math.round(newConsoles.reduce((a, b) => a + (Number(b.cost_2026) || 0), 0));
+  const reactivatedRev = Math.round(reactivatedCrossSell.reduce((a, b) => a + (Number(b.cost_2026) || 0), 0));
+  const newLogosRev = newConsolesRev + reactivatedRev;
   const churnRev = Math.round(churned.reduce((a, b) => a + (Number(b.cost_2025_ytd) || 0), 0));
   const expansionGain = Math.round(expansions.reduce((a, b) => a + (Number(b.diff_ytd) || 0), 0));
   const contractionLoss = Math.round(contractions.reduce((a, b) => a + (Number(b.diff_ytd) || 0), 0));
+
+  // Gross drop & Commercial absorption metrics
+  const grossDrop = contractionLoss - churnRev; // negative number (e.g., -1,192,765)
+  const grossDropPct = total2025_ytd > 0 ? Number(((grossDrop / total2025_ytd) * 100).toFixed(1)) : 0;
+  const commercialGain = expansionGain + newConsolesRev + reactivatedRev;
+  const dropAbsorbedPct = Math.abs(grossDrop) > 0
+    ? Number(((commercialGain / Math.abs(grossDrop)) * 100).toFixed(1))
+    : 0;
+
+  // Sub-breakdown of Reactivated / Cross-Sell
+  const reactivatedBreakdown = {
+    freeTierCount: reactivatedCrossSell.filter(c => c.subStatus.includes('Capa Gratuita')).length,
+    freeTierRev: Math.round(reactivatedCrossSell.filter(c => c.subStatus.includes('Capa Gratuita')).reduce((a, b) => a + Number(b.cost_2026 || 0), 0)),
+    crossSellCount: reactivatedCrossSell.filter(c => c.subStatus.includes('Cross-Sell')).length,
+    crossSellRev: Math.round(reactivatedCrossSell.filter(c => c.subStatus.includes('Cross-Sell')).reduce((a, b) => a + Number(b.cost_2026 || 0), 0)),
+    reactivatedPre25Count: reactivatedCrossSell.filter(c => c.subStatus.includes('Reactivado')).length,
+    reactivatedPre25Rev: Math.round(reactivatedCrossSell.filter(c => c.subStatus.includes('Reactivado')).reduce((a, b) => a + Number(b.cost_2026 || 0), 0))
+  };
 
   // Net Revenue Retention (same cohort 2025 -> 2026 YTD)
   const nrr = total2025_ytd > 0
     ? Number((((total2026 - newLogosRev) / total2025_ytd) * 100).toFixed(1))
     : 0;
 
-  const top10Rev = Math.round(clientRows.slice(0, 10).reduce((a, b) => a + (Number(b.cost_2026) || 0), 0));
+  const top10Rev = Math.round(enrichedClients.slice(0, 10).reduce((a, b) => a + (Number(b.cost_2026) || 0), 0));
   const top10Share = total2026 > 0 ? Number(((top10Rev / total2026) * 100).toFixed(1)) : 0;
 
   // Format all clients
-  const allClientsFormatted = clientRows.map(c => {
+  const allClientsFormatted = enrichedClients.map(c => {
     const c25 = Math.round(Number(c.cost_2025) || 0);
     const c25Ytd = Math.round(Number(c.cost_2025_ytd) || 0);
     const c26 = Math.round(Number(c.cost_2026) || 0);
@@ -191,7 +287,79 @@ async function fetchBigQueryData() {
       diffPct: c25Ytd > 0
         ? (((c26 - c25Ytd) / c25Ytd) * 100).toFixed(1) + '%'
         : (c26 > 0 ? '+100%' : '-100%'),
-      status: c.status
+      status: c.status,
+      subStatus: c.subStatus || ''
+    };
+  });
+
+  // Pareto of Drops Analysis (Contraction + Churn)
+  const dropsSorted = allClientsFormatted
+    .filter(c => c.diff < 0)
+    .sort((a, b) => a.diff - b.diff);
+
+  const totalDropsSum = dropsSorted.reduce((acc, c) => acc + c.diff, 0);
+
+  // Detect known console migrations (same client growing in another console, e.g. OXXO KOF CO->MX, 99 MINUTOS CO->MX)
+  const detectMigrationNote = (client) => {
+    const upper = client.name.toUpperCase();
+    if (upper.includes('OXXO KOF') && upper.includes('SERVINFORMACION')) {
+      const sibling = allClientsFormatted.find(x => x.name.toUpperCase().includes('OXXO KOF') && x.name.toUpperCase().includes('SERVIMEXICO'));
+      if (sibling && sibling.diff > 0) return `Migración CO→MX (+$${Math.round(sibling.diff / 1000)}k en MX)`;
+    }
+    if (upper.includes('99 MINUTOS') && upper.includes('SERVINFORMACION')) {
+      const sibling = allClientsFormatted.find(x => x.name.toUpperCase().includes('99MINUTOS') && x.name.toUpperCase().includes('SERVIMEXICO'));
+      if (sibling && sibling.diff > 0) return `Migración CO→MX (+$${Math.round(sibling.diff / 1000)}k en MX)`;
+    }
+    return '';
+  };
+
+  let cumDrop = 0;
+  const topDrops = dropsSorted.slice(0, 10).map((c, idx) => {
+    cumDrop += c.diff;
+    return {
+      rank: idx + 1,
+      id: c.id,
+      name: c.name,
+      shortName: shortClientName(c.name),
+      status: c.status,
+      cost25_ytd: c.cost25_ytd,
+      cost26: c.cost26,
+      diff: c.diff,
+      pctOfDrop: totalDropsSum !== 0 ? Number(((c.diff / totalDropsSum) * 100).toFixed(1)) : 0,
+      cumPct: totalDropsSum !== 0 ? Number(((cumDrop / totalDropsSum) * 100).toFixed(1)) : 0,
+      migrationNote: detectMigrationNote(c)
+    };
+  });
+
+  const scenarioDefs = [
+    { key: 'EX_TOP1', n: 1, title: 'Sin Rappi (Top 1)', shortLabel: 'Sin Rappi' },
+    { key: 'EX_TOP3', n: 3, title: 'Sin Top 3 Caídas', shortLabel: 'Sin Top 3' },
+    { key: 'EX_TOP5', n: 5, title: 'Sin Top 5 Caídas', shortLabel: 'Sin Top 5' },
+    { key: 'EX_TOP10', n: 10, title: 'Sin Pareto Top 10', shortLabel: 'Sin Pareto Top 10' }
+  ];
+
+  const exParetoScenarios = scenarioDefs.map(def => {
+    const excluded = topDrops.slice(0, def.n);
+    const excl25 = excluded.reduce((a, b) => a + b.cost25_ytd, 0);
+    const excl26 = excluded.reduce((a, b) => a + b.cost26, 0);
+    const exclDiff = excl26 - excl25;
+    const rest25 = total2025_ytd - excl25;
+    const rest26 = total2026 - excl26;
+    const restDiff = rest26 - rest25;
+    const restGrowthPct = rest25 > 0 ? Number(((restDiff / rest25) * 100).toFixed(1)) : 0;
+    const pctOfGrossDrop = totalDropsSum !== 0 ? Number(((exclDiff / totalDropsSum) * 100).toFixed(1)) : 0;
+    return {
+      key: def.key,
+      n: def.n,
+      title: def.title,
+      shortLabel: def.shortLabel,
+      excludedDrop: exclDiff,
+      pctOfGrossDrop,
+      rest25,
+      rest26,
+      restDiff,
+      restGrowthPct,
+      excludedAccounts: excluded
     };
   });
 
@@ -208,7 +376,6 @@ async function fetchBigQueryData() {
     };
   });
 
-  // Helper to find specific key SKUs for executive cards and donut
   const findSku = (exactName) => {
     const row = skuRows.find(s => (s.skudesc || '').toLowerCase() === exactName.toLowerCase());
     const c25 = Math.round(Number(row?.cost_2025_ytd) || 0);
@@ -239,7 +406,6 @@ async function fetchBigQueryData() {
     ]
   };
 
-  // Pipeline Won / In-Contract (Avianca & Metro de Santiago)
   const pipelineWon = [
     {
       name: 'Avianca Holdings S.A. (Check-in USA)',
@@ -289,14 +455,29 @@ async function fetchBigQueryData() {
       nrr,
       top10Rev,
       top10Share,
-      newLogosCount: newLogos.length,
+      newLogosCount: allNewBilling.length,
       newLogosRev,
+      newConsolesCount: newConsoles.length,
+      newConsolesRev,
+      reactivatedCount: reactivatedCrossSell.length,
+      reactivatedRev,
+      reactivatedBreakdown,
       churnCount: churned.length,
       churnRev,
       expansionCount: expansions.length,
       expansionGain,
       contractionCount: contractions.length,
-      contractionLoss
+      contractionLoss,
+      grossDrop,
+      grossDropPct,
+      commercialGain,
+      dropAbsorbedPct
+    },
+    paretoAnalysis: {
+      totalGrossDrop: totalDropsSum,
+      totalDropAccounts: dropsSorted.length,
+      topDrops,
+      scenarios: exParetoScenarios
     },
     keySkus: {
       dynamicMaps: skuDynamicMaps,
@@ -315,13 +496,11 @@ async function fetchBigQueryData() {
 async function main() {
   const payload = await fetchBigQueryData();
 
-  // 1. Write data.js
   const dataJsPath = path.join(ROOT_DIR, 'data.js');
   const dataJsContent = `window.dashboardData = ${JSON.stringify(payload)};\n`;
   fs.writeFileSync(dataJsPath, dataJsContent, 'utf8');
   console.log(`[Refresh] Actualizado ${dataJsPath} (${(dataJsContent.length / 1024).toFixed(1)} KB)`);
 
-  // 2. Inject into index.html between markers
   const indexPath = path.join(ROOT_DIR, 'index.html');
   let html = fs.readFileSync(indexPath, 'utf8');
   const startMarker = '<!-- DASHBOARD_DATA_START -->';
@@ -342,13 +521,13 @@ async function main() {
     corte: payload.meta.lastUpdatedLabel,
     total2025_ytd: payload.kpis.total2025_ytd,
     total2026: payload.kpis.total2026,
-    diff_ytd: payload.kpis.diff_ytd,
     diff_ytd_pct: payload.kpis.diff_ytd_pct,
-    nov2026: payload.monthly2026[10],
-    dic2026: payload.monthly2026[11],
-    clients2026: payload.kpis.clients2026,
-    nrr: payload.kpis.nrr,
-    routesPro: payload.keySkus.routesPro
+    grossDropPct: payload.kpis.grossDropPct,
+    dropAbsorbedPct: payload.kpis.dropAbsorbedPct,
+    newConsoles: `${payload.kpis.newConsolesCount} ($${payload.kpis.newConsolesRev})`,
+    reactivatedCrossSell: `${payload.kpis.reactivatedCount} ($${payload.kpis.reactivatedRev})`,
+    exTop5Growth: payload.paretoAnalysis.scenarios.find(s => s.key === 'EX_TOP5')?.restGrowthPct + '%',
+    exTop10Growth: payload.paretoAnalysis.scenarios.find(s => s.key === 'EX_TOP10')?.restGrowthPct + '%'
   });
 }
 
