@@ -1,7 +1,7 @@
 # Refresco diario automatico del Tablero Ejecutivo GMP -> GitHub -> Vercel
 # Usa las credenciales locales ADC de Google Cloud (sin requerir Service Account JSON)
 
-$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Continue"
 $RepoDir = Split-Path -Parent $PSScriptRoot
 $LogDir = Join-Path $RepoDir "logs"
 if (!(Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null }
@@ -12,31 +12,45 @@ function Write-Log($msg) {
   "[$ts] $msg" | Out-File -FilePath $LogFile -Append -Encoding utf8
 }
 
-try {
-  Set-Location $RepoDir
-  Write-Log "=== Iniciando refresco diario de BigQuery ==="
+function Invoke-Native($exe, $arguments) {
+  $output = & $exe @arguments 2>&1
+  foreach ($line in $output) { Write-Log "$line" }
+  return $LASTEXITCODE
+}
 
-  # Asegurar que el repo local este sincronizado antes de escribir
-  git pull --rebase origin main 2>&1 | ForEach-Object { Write-Log $_ }
+Set-Location $RepoDir
+Write-Log "=== Iniciando refresco diario de BigQuery ==="
 
-  # Ejecutar extraccion de BigQuery y regeneracion de data.js + index.html
-  node scripts/refresh-dashboard.mjs 2>&1 | ForEach-Object { Write-Log $_ }
-  if ($LASTEXITCODE -ne 0) {
-    throw "refresh-dashboard.mjs finalizo con codigo $LASTEXITCODE"
+# 1. Sincronizar repo local
+$code = Invoke-Native "git" @("pull", "--rebase", "origin", "main")
+if ($code -ne 0) {
+  Write-Log "ERROR: git pull fallo con codigo $code"
+  exit $code
+}
+
+# 2. Consultar BigQuery y regenerar data.js + index.html
+$code = Invoke-Native "node" @("scripts/refresh-dashboard.mjs")
+if ($code -ne 0) {
+  Write-Log "ERROR: refresh-dashboard.mjs fallo con codigo $code"
+  exit $code
+}
+
+# 3. Verificar cambios y publicar a GitHub (dispara deploy automatico en Vercel)
+& git diff --quiet index.html data.js
+if ($LASTEXITCODE -eq 0) {
+  Write-Log "Sin cambios respecto al ultimo corte publicado."
+} else {
+  $DateLabel = Get-Date -Format "yyyy-MM-dd HH:mm"
+  Invoke-Native "git" @("add", "index.html", "data.js") | Out-Null
+  $code = Invoke-Native "git" @("commit", "-m", "chore(data): refresco automatico diario BigQuery ($DateLabel)")
+  if ($code -ne 0) {
+    Write-Log "ERROR: git commit fallo con codigo $code"
+    exit $code
   }
-
-  # Verificar si hubo cambios reales en los datos
-  git diff --quiet index.html data.js
-  if ($LASTEXITCODE -eq 0) {
-    Write-Log "Sin cambios respecto al ultimo corte publicado."
-  } else {
-    $DateLabel = Get-Date -Format "yyyy-MM-dd HH:mm"
-    git add index.html data.js
-    git commit -m "chore(data): refresco automatico diario BigQuery ($DateLabel)" 2>&1 | ForEach-Object { Write-Log $_ }
-    git push origin main 2>&1 | ForEach-Object { Write-Log $_ }
-    Write-Log "Push completado. Vercel desplegara automaticamente en ~15 segundos."
+  $code = Invoke-Native "git" @("push", "origin", "main")
+  if ($code -ne 0) {
+    Write-Log "ERROR: git push fallo con codigo $code"
+    exit $code
   }
-} catch {
-  Write-Log "ERROR: $($_.Exception.Message)"
-  exit 1
+  Write-Log "Refresco y push completados con exito. Vercel desplegara en ~15 segundos."
 }
