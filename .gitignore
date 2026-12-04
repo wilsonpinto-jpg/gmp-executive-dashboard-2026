@@ -1,1 +1,4 @@
-.vercel
+node_modules/
+.vercel/
+.env
+*.json.key

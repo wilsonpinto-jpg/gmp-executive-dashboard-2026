@@ -1,0 +1,50 @@
+name: Refresco Diario BigQuery -> Vercel
+
+on:
+  schedule:
+    # Todos los días a las 07:00 AM hora Colombia (12:00 UTC)
+    - cron: '0 12 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  refresh-dashboard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Authenticate to Google Cloud
+        id: gcp-auth
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Refresh dashboard data from BigQuery
+        env:
+          GCP_PROJECT_ID: servin-maps-dev
+        run: npm run refresh
+
+      - name: Commit and push updated dashboard (triggers Vercel deploy)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet index.html data.js; then
+            echo "Sin cambios en los datos de BigQuery."
+          else
+            DATE_COL=$(TZ="America/Bogota" date +"%Y-%m-%d %H:%M COT")
+            git add index.html data.js
+            git commit -m "chore(data): refresco automático BigQuery ($DATE_COL)"
+            git push
+          fi

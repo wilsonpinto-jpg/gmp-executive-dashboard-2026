@@ -1,15 +1,25 @@
 # Tablero Ejecutivo Google Maps Platform (2025 vs 2026 YTD)
 ## Vicepresidencia de Producto & Estrategia Comercial
 
-Dashboard gerencial autónomo e interactivo para la auditoría de facturación, comportamiento de cohortes y adopción de SKUs de **Google Maps Platform**.
+Dashboard gerencial autónomo e interactivo con **actualización diaria automática desde BigQuery** hacia Vercel (`https://informe-gmp-servinformacion.vercel.app/`).
 
-### 📊 Alcance del Tablero
-- **Facturación Auditada:** Comparativa 2025 vs 2026 YTD ($7.47M USD en volumen acumulado).
-- **Métricas C-Level:** Variación neta, ARPU, Net Revenue Retention (NRR 92.5%) e hiperconcentración Pareto (58.3% en Top 10).
-- **Matriz Completa de Cohortes:** 420 cuentas activas en 2026, 47 New Logos, 73 cuentas en Expansión, 77 en Contracción y 53 en Churn.
-- **Pipeline Estratégico:** Visualización de cuentas ganadas en onboarding (Metro de Santiago y Avianca).
-- **Top SKUs:** Aceleración de `Routes: Compute Routes Pro` (+48.1%) y migración de catálogo a `Places Details Pro`.
-- **Hoja de Ruta 2027:** Plan de blindaje de cuentas y adopción de APIs avanzadas (Address Validation, Fleet Engine / Mobility).
+### Arquitectura de Actualización Automática
+- **Script de extracción:** `scripts/refresh-dashboard.mjs` consulta `servin-maps-dev.bd_places_ins.consumo_maps_wilson_2026`, recalcula todos los KPIs, cohortes, curvas mensuales y SKUs, y actualiza `data.js` e `index.html`.
+- **Workflow diario:** `.github/workflows/daily-refresh.yml` se ejecuta todos los días a las **07:00 a. m. hora Colombia** (`0 12 * * *` UTC) y también permite ejecución manual desde la pestaña **Actions** en GitHub.
+- **Despliegue:** Al detectar cambios en `index.html` / `data.js`, hace commit automático a `main` y Vercel redespliega en segundos.
+
+### Configuración única del Secret en GitHub (para habilitar el cron automático)
+1. En GCP (`servin-maps-dev`), crear o usar una Service Account con roles de solo lectura: `roles/bigquery.dataViewer` y `roles/bigquery.jobUser`.
+2. Descargar la llave JSON de esa Service Account.
+3. En GitHub → **Settings → Secrets and variables → Actions → New repository secret**:
+   - **Name:** `GCP_SA_KEY`
+   - **Value:** contenido completo del archivo JSON de la Service Account.
+
+### Ejecución manual local
+```bash
+npm install
+npm run refresh
+```
 
 ---
 **Autor:** Wilson Pinto (BDM & Solutions Architect - Servinformación)  
